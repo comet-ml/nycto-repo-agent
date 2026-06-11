@@ -1,0 +1,56 @@
+name: Test Nycto (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to triage
+        required: true
+        type: number
+
+# One run per issue at a time
+concurrency:
+  group: nycto-issue-${{ github.event.inputs.issue_number }}
+  cancel-in-progress: true
+
+jobs:
+  test-nycto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+      contents: read
+
+    steps:
+      - name: Validate secrets
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          OPIK_WORKSPACE: ${{ secrets.OPIK_WORKSPACE }}
+        run: |
+          MISSING=""
+          [ -z "$ANTHROPIC_API_KEY" ] && MISSING="$MISSING ANTHROPIC_API_KEY"
+          # Opik is a hard requirement — Nycto sources its prompt from Opik and traces there.
+          [ -z "$OPIK_API_KEY" ] && MISSING="$MISSING OPIK_API_KEY"
+          [ -z "$OPIK_WORKSPACE" ] && MISSING="$MISSING OPIK_WORKSPACE"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required config:$MISSING"
+            exit 1
+          fi
+          echo "All required config present"
+
+      - name: Checkout Nycto
+        uses: actions/checkout@v4
+
+      - name: Run Nycto action
+        uses: ./
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+        env:
+          NYCTO_ESCALATION_TAG: ${{ vars.NYCTO_ESCALATION_TAG || 'Escalated request' }}
+          NYCTO_GITHUB_REPO_OWNER: ${{ vars.NYCTO_GITHUB_REPO_OWNER }}
+          NYCTO_GITHUB_REPO_NAME: ${{ vars.NYCTO_GITHUB_REPO_NAME }}
+          OPIK_API_KEY: ${{ secrets.OPIK_API_KEY }}
+          OPIK_WORKSPACE: ${{ secrets.OPIK_WORKSPACE }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue_number }}

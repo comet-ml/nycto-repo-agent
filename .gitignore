@@ -1,0 +1,13 @@
+.env
+*.pyc
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging artifacts (pip install -e . / python -m build)
+build/
+dist/
+*.egg-info/
+# Claude Code local settings (personal)
+.claude/settings.local.json
