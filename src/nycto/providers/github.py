@@ -3,6 +3,16 @@ from __future__ import annotations
 
 from github import Github, GithubException
 
+from nycto.identity import is_nycto_comment
+
+# Keep the most recent comments to bound API cost on long threads. Conversation
+# trimming/coalescing happens downstream in nycto.agent.build_conversation; this
+# is just a safety ceiling on what we fetch.
+_MAX_COMMENTS = 50
+# Per-comment body cap. Generous (vs. the old 500) so back-and-forth context
+# survives — a follow-up often hinges on the detail of an earlier comment.
+_COMMENT_BODY_LIMIT = 4000
+
 
 class GitHubProvider:
     def __init__(self, token: str, owner: str, name: str):
@@ -19,13 +29,37 @@ class GitHubProvider:
     def name(self) -> str:
         return self._name
 
+    @property
+    def bot_login(self) -> str | None:
+        """The authenticated user's login, cached. Best-effort: the GitHub
+        Actions token frequently can't resolve a user, so callers must not rely
+        on this alone to recognize Nycto's comments (the feedback marker is the
+        authoritative signal — see nycto.identity)."""
+        if not hasattr(self, "_bot_login"):
+            try:
+                self._bot_login: str | None = self._gh.get_user().login
+            except Exception:
+                self._bot_login = None
+        return self._bot_login
+
     # ---- read ----
 
     def get_issue_data(self, issue_number: int) -> dict:
         issue = self._repo.get_issue(issue_number)
+        bot_login = self.bot_login
+        # Keep the most recent _MAX_COMMENTS in chronological order.
+        raw_comments = list(issue.get_comments())[-_MAX_COMMENTS:]
         comments = [
-            {"author": c.user.login, "body": (c.body or "")[:500]}
-            for c in list(issue.get_comments())[:20]
+            {
+                "id": c.id,
+                "author": c.user.login if c.user else None,
+                "body": (c.body or "")[:_COMMENT_BODY_LIMIT],
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "is_nycto": is_nycto_comment(
+                    c.user.login if c.user else None, c.body, bot_login
+                ),
+            }
+            for c in raw_comments
         ]
         return {
             "number": issue.number,
@@ -93,6 +127,13 @@ class GitHubProvider:
 
     def add_reaction(self, issue_number: int, reaction: str) -> None:
         self._repo.get_issue(issue_number).create_reaction(reaction)
+
+    def add_reaction_to_comment(
+        self, issue_number: int, comment_id: int, reaction: str
+    ) -> None:
+        """React to a specific issue comment. Used to acknowledge the comment
+        that triggered a follow-up run, rather than the issue as a whole."""
+        self._repo.get_issue(issue_number).get_comment(comment_id).create_reaction(reaction)
 
     def apply_label(self, issue_number: int, label_name: str) -> str:
         issue = self._repo.get_issue(issue_number)

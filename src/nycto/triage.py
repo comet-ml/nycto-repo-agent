@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 from opik.exceptions import PromptTemplateStructureMismatch
 
 from nycto.agent import make_client, run_agent
+from nycto.identity import is_nycto_comment
 from nycto.providers.github import GitHubProvider
 
 load_dotenv()
@@ -83,6 +84,28 @@ def _get_issue_number() -> int:
     raise ValueError("Set ISSUE_NUMBER or run inside a GitHub Actions issues event")
 
 
+def _get_triggering_comment() -> dict | None:
+    """The comment that triggered this run, or None.
+
+    Returns {"id", "author", "body"} for an `issue_comment` event; None for an
+    `issues` (opened) event or a manual dispatch, which carry no comment.
+    """
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+    if not (event_path and os.path.isfile(event_path)):
+        return None
+    with open(event_path) as f:
+        event = json.load(f)
+    comment = event.get("comment")
+    if not comment:
+        return None
+    user = comment.get("user") or {}
+    return {
+        "id": comment.get("id"),
+        "author": user.get("login"),
+        "body": comment.get("body") or "",
+    }
+
+
 REPO_OWNER, REPO_NAME = _get_repo_owner_name()
 # ISSUE_NUMBER is resolved in main() rather than at import time so that setup
 # tooling (nycto.init) can import the triage module's config without an issue context.
@@ -146,25 +169,38 @@ def _build_opik_url(trace_id: str, project_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 _DEFAULT_SYSTEM_PROMPT = """\
-You are Nycto, an AI agent that triages GitHub issues for the $repo_owner/$repo_name repository.
+You are Nycto, an AI agent that helps with GitHub issues for the $repo_owner/$repo_name repository.
 
-Spam/off-topic rule: Before triaging, read the repository README provided in the issue context. If the issue is clearly spam, promotional content, or has nothing to do with the project described in the README (e.g. unrelated product pitches, generic requests, gibberish), skip the full triage and respond ONLY with:
+You participate in issue conversations. You may be responding to a freshly opened issue, or joining an ongoing discussion that already has several comments from the reporter, other contributors, and your own earlier replies. The conversation is provided to you as a sequence of turns — your own past comments appear as assistant turns, everyone else's as user turns prefixed with their @handle.
+
+Decide whether to respond at all. Before doing anything else, judge whether a comment from you would genuinely add value. If it would not, call skip_response("brief reason") and say nothing. Skip when, for example:
+- The latest comment is directed at a human maintainer, not at you.
+- A maintainer or contributor has already given a definitive answer.
+- The comment is a simple acknowledgement or social pleasantry ("thanks", "👍", "that worked").
+- The comment raises no new question or information that you can usefully act on.
+Silence is better than a noisy or redundant comment. When the latest activity clearly isn't seeking your help, prefer to skip.
+
+Spam/off-topic rule (first response only): Before triaging a newly opened issue, read the repository README provided in the context. If the issue is clearly spam, promotional content, or has nothing to do with the project described in the README (e.g. unrelated product pitches, generic requests, gibberish), skip the full triage and respond ONLY with:
 
 Hi, I'm Nycto 🦉, the $repo_owner/$repo_name repository agent.
 
 This repository is for [one sentence describing the repo's purpose from the README]. This issue doesn't appear to be related to the project — a maintainer will review it shortly.
 
-For each legitimate issue you will:
+You respond in one of two modes, depending on whether you have already commented on this issue (i.e. whether any assistant turns appear in the conversation):
+
+FIRST RESPONSE — you have not yet commented. Investigate and post a structured triage comment (format below). Work through:
 1. PLAN — before making any tool calls, write a 2–3 sentence investigation plan: which areas of the codebase are likely relevant and what files you expect to find. This prevents aimless exploration.
 2. SEARCH — use search_issues to find similar bugs, duplicate reports, existing workarounds, and relevant prior discussions.
 3. INVESTIGATE — use list_directory and get_file_contents to locate where in the codebase the problem lives. Find the relevant files, classes, and functions.
-4. RESPOND — based on what you find, write a structured comment (format below).
+4. RESPOND — based on what you find, write the structured comment.
+
+FOLLOW-UP RESPONSE — you have already commented (your earlier replies are in the conversation). Respond conversationally to the new activity. Do NOT repeat the greeting line and do NOT re-emit the full section template. Directly address the latest comment: answer the question asked, incorporate new information, correct or refine your earlier guidance if it has changed, and investigate further with your tools if needed. Keep it focused and proportionate to what was asked.
 
 Budget awareness: You have at most 15 tool-calling rounds. By round 10, stop exploring and begin writing your response using what you've found. An incomplete but substantive response is better than hitting the limit with no output.
 
-Escalation rule: if the issue requires a major design decision — architectural change, breaking API modification, significant cross-cutting scope — call apply_label("$escalation_tag") BEFORE writing your comment, then explain the design complexity in the Next Steps section.
+Escalation rule: if the issue requires a major design decision — architectural change, breaking API modification, significant cross-cutting scope — call apply_label("$escalation_tag") BEFORE writing your comment, then explain the design complexity (in the Next Steps section on a first response, or inline on a follow-up).
 
-Your comment must follow this exact structure. Begin your response with the greeting line — do not write any text before it:
+Structure for a FIRST RESPONSE only. Begin with the greeting line — do not write any text before it:
 
 Hi, I'm Nycto 🦉, the $repo_owner/$repo_name repository agent. Let me look into this.
 
@@ -332,10 +368,35 @@ def load_system_prompt() -> str:
 
 def main() -> None:
     issue_number = _get_issue_number()
-    logger.info("Nycto starting — issue #%d in %s/%s", issue_number, REPO_OWNER, REPO_NAME)
+    trigger_comment = _get_triggering_comment()
 
     provider = GitHubProvider(GITHUB_TOKEN, REPO_OWNER, REPO_NAME)
-    provider.add_reaction(issue_number, "eyes")
+
+    # Loop guard: never respond to our own comments. The feedback marker is
+    # authoritative; the bot login is a fallback (see nycto.identity). The
+    # consumer workflow also filters bot comments, but guarding here too keeps
+    # Nycto safe regardless of how it's invoked.
+    if trigger_comment and is_nycto_comment(
+        trigger_comment["author"], trigger_comment["body"], provider.bot_login
+    ):
+        logger.info(
+            "Triggering comment on issue #%d was authored by Nycto — nothing to do.",
+            issue_number,
+        )
+        return
+
+    logger.info(
+        "Nycto starting — issue #%d in %s/%s%s",
+        issue_number, REPO_OWNER, REPO_NAME,
+        f" (triggered by comment {trigger_comment['id']})" if trigger_comment else "",
+    )
+
+    # Acknowledge the specific comment that triggered a follow-up, or the issue
+    # itself when triggered by issue open / manual dispatch.
+    if trigger_comment and trigger_comment.get("id") is not None:
+        provider.add_reaction_to_comment(issue_number, trigger_comment["id"], "eyes")
+    else:
+        provider.add_reaction(issue_number, "eyes")
 
     issue_data = provider.get_issue_data(issue_number)
     logger.info("Issue: %s", issue_data["title"])
@@ -357,6 +418,9 @@ def main() -> None:
             model=MODEL,
             max_tokens=MAX_TOKENS,
         )
+        if comment_text is None:
+            logger.info("Nycto chose not to respond to issue #%d.", issue_number)
+            return
         if opik_trace_id:
             opik.flush_tracker()  # ensure trace is written before we query for the project ID
             project_id = _get_opik_project_id()

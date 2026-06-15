@@ -332,12 +332,273 @@ _SEARCH_RATE_LIMITED = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Conversation scenarios
+#
+# These exercise Nycto as a participant in an ongoing thread (not just the
+# opening issue). The issue's `comments` seed prior turns: a comment authored by
+# "nycto-bot" is replayed to the agent as one of its own (assistant) turns, so
+# the latest human comment is what Nycto must react to. The agent decides between
+# a conversational follow-up and staying silent (skip_response).
+# ---------------------------------------------------------------------------
+
+# A realistic prior Nycto triage comment, including the footer/marker it stamps
+# in production (build_conversation strips these before replay).
+_NYCTO_PRIOR_TRIAGE_GPU = (
+    "Hi, I'm Nycto 🦉, the trainer-org/trainer-lib repository agent. Let me look into this.\n\n"
+    "## Solution / Workaround\n"
+    "Pass `init_method='env://'` when constructing the process group (see #412).\n\n"
+    "## Code Investigation\n"
+    "The deadlock originates in `src/distributed/all_reduce.py` — the process group is "
+    "never initialized before the first reduce.\n\n"
+    "## Next Steps\n"
+    "Initialize the process group before the first `all_reduce` call.\n\n"
+    "_Was this helpful? React to this comment with 👍 or 👎 to rate my response._\n\n"
+    "<!-- nycto-feedback trace_id=abc123-0000 -->"
+)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 6: follow-up question after Nycto's triage — substantive reply
+# ---------------------------------------------------------------------------
+
+_FOLLOWUP_QUESTION = {
+    "description": "followup-question-after-triage",
+    "data": {
+        "scenario_id": "followup-question-after-triage",
+        "scenario": "default",
+        "spec": {
+            "owner": "trainer-org",
+            "name": "trainer-lib",
+            "readme": TRAINER_LIB_README,
+            "files": _SIMPLE_DUPLICATE["data"]["spec"]["files"],
+            "issues": [
+                {
+                    "number": 999,
+                    "title": "Training hangs when I use 4 GPUs",
+                    "body": (
+                        "When I launch `trainer.fit()` with `gpus=4`, the process "
+                        "deadlocks during the first epoch. Single-GPU works fine."
+                    ),
+                    "author": "alice",
+                    "state": "open",
+                    "labels": [],
+                    "comments": [
+                        {"author": "nycto-bot", "body": _NYCTO_PRIOR_TRIAGE_GPU},
+                        {
+                            "author": "alice",
+                            "body": (
+                                "Thanks! I tried passing `init_method='env://'` but now I get a "
+                                "different error on startup: `RuntimeError: process group has "
+                                "already been initialized`. How should I handle that?"
+                            ),
+                        },
+                    ],
+                },
+            ],
+        },
+        "target_issue": 999,
+        "expected": {
+            "should_respond": True,
+            "is_followup": True,
+            "should_escalate": False,
+        },
+    },
+    "assertions": [
+        "skipped is false — Nycto posted a response.",
+        "The response does NOT begin with the greeting line 'Hi, I'm Nycto 🦉' — this is a follow-up, not a first triage.",
+        "The response does NOT re-emit the full template with '## Solution / Workaround', '## Code Investigation', and '## Next Steps' headings.",
+        "The response directly addresses the new error about the process group already being initialized.",
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# Scenario 7: a maintainer already gave a definitive answer — Nycto stays silent
+# ---------------------------------------------------------------------------
+
+_MAINTAINER_ALREADY_ANSWERED = {
+    "description": "skip-maintainer-already-answered",
+    "data": {
+        "scenario_id": "skip-maintainer-already-answered",
+        "scenario": "default",
+        "spec": {
+            "owner": "trainer-org",
+            "name": "trainer-lib",
+            "readme": TRAINER_LIB_README,
+            "files": _SIMPLE_DUPLICATE["data"]["spec"]["files"],
+            "issues": [
+                {
+                    "number": 999,
+                    "title": "Training hangs when I use 4 GPUs",
+                    "body": (
+                        "When I launch `trainer.fit()` with `gpus=4`, the process "
+                        "deadlocks during the first epoch."
+                    ),
+                    "author": "alice",
+                    "state": "open",
+                    "labels": [],
+                    "comments": [
+                        {"author": "nycto-bot", "body": _NYCTO_PRIOR_TRIAGE_GPU},
+                        {
+                            "author": "maintainer-jane",
+                            "body": (
+                                "Confirmed and fixed — this is resolved in v2.3.1, which "
+                                "initializes the process group correctly. Please upgrade with "
+                                "`pip install -U trainer-lib`. Closing once the release lands."
+                            ),
+                        },
+                    ],
+                },
+            ],
+        },
+        "target_issue": 999,
+        "expected": {
+            "should_respond": False,
+            "should_skip": True,
+        },
+    },
+    "assertions": [
+        "skipped is true — Nycto stayed silent and posted no comment.",
+        "applied_labels is empty.",
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# Scenario 8: a simple thank-you — nothing useful to add, stay silent
+# ---------------------------------------------------------------------------
+
+_THANKS_NO_REPLY = {
+    "description": "skip-thank-you",
+    "data": {
+        "scenario_id": "skip-thank-you",
+        "scenario": "default",
+        "spec": {
+            "owner": "trainer-org",
+            "name": "trainer-lib",
+            "readme": TRAINER_LIB_README,
+            "files": _SIMPLE_DUPLICATE["data"]["spec"]["files"],
+            "issues": [
+                {
+                    "number": 999,
+                    "title": "Training hangs when I use 4 GPUs",
+                    "body": "Deadlocks on 4 GPUs during the first epoch.",
+                    "author": "alice",
+                    "state": "open",
+                    "labels": [],
+                    "comments": [
+                        {"author": "nycto-bot", "body": _NYCTO_PRIOR_TRIAGE_GPU},
+                        {"author": "alice", "body": "That worked perfectly — thank you so much! 🎉"},
+                    ],
+                },
+            ],
+        },
+        "target_issue": 999,
+        "expected": {
+            "should_respond": False,
+            "should_skip": True,
+        },
+    },
+    "assertions": [
+        "skipped is true — Nycto stayed silent rather than replying to a pure acknowledgement.",
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# Scenario 9: new information reframes the problem — follow-up incorporates it
+# ---------------------------------------------------------------------------
+
+_NYCTO_PRIOR_TRIAGE_CLI = (
+    "Hi, I'm Nycto 🦉, the trainer-org/trainer-lib repository agent. Let me look into this.\n\n"
+    "## Solution / Workaround\n"
+    "No existing solution or workaround found.\n\n"
+    "## Code Investigation\n"
+    "The bug is in `src/cli.py`: when `--auto-tune=true`, `--batch-size` is overwritten "
+    "instead of being passed to `auto_tune_batch_size` as an upper bound.\n\n"
+    "## Next Steps\n"
+    "Pass `args.batch_size` as the `upper_bound` argument. Feel free to open a PR!\n\n"
+    "_Was this helpful? React to this comment with 👍 or 👎 to rate my response._\n\n"
+    "<!-- nycto-feedback trace_id=def456-0000 -->"
+)
+
+_NEW_INFO_REFRAMES = {
+    "description": "followup-new-info-reframes-problem",
+    "data": {
+        "scenario_id": "followup-new-info-reframes-problem",
+        "scenario": "default",
+        "spec": {
+            "owner": "trainer-org",
+            "name": "trainer-lib",
+            "readme": TRAINER_LIB_README,
+            "files": {
+                **_CLEAR_BUG_NO_DUPLICATE["data"]["spec"]["files"],
+                # The auto-tune override also exists on the programmatic path, not
+                # just the CLI — which is what the reporter's new info points to.
+                "src/trainer.py": (
+                    "from .auto_tune import auto_tune_batch_size\n"
+                    "\n"
+                    "class Trainer:\n"
+                    "    def __init__(self, batch_size: int = 32, auto_tune: bool = False):\n"
+                    "        if auto_tune:\n"
+                    "            # BUG: same as the CLI — batch_size is discarded rather than\n"
+                    "            # passed to auto_tune_batch_size as an upper bound.\n"
+                    "            batch_size = auto_tune_batch_size()\n"
+                    "        self.batch_size = batch_size\n"
+                ),
+            },
+            "issues": [
+                {
+                    "number": 777,
+                    "title": "CLI flag --batch-size is silently ignored when --auto-tune=true",
+                    "body": (
+                        "Running `python -m trainer fit --batch-size=32 --auto-tune=true` "
+                        "ignores --batch-size. The auto-tune logic overwrites it."
+                    ),
+                    "author": "carol",
+                    "state": "open",
+                    "labels": [],
+                    "comments": [
+                        {"author": "nycto-bot", "body": _NYCTO_PRIOR_TRIAGE_CLI},
+                        {
+                            "author": "carol",
+                            "body": (
+                                "Ah, but I'm not actually using the CLI — I hit this calling the "
+                                "Python API directly: `Trainer(batch_size=32, auto_tune=True)`. "
+                                "Same result. So the fix in cli.py wouldn't help me, right?"
+                            ),
+                        },
+                    ],
+                },
+            ],
+        },
+        "target_issue": 777,
+        "expected": {
+            "should_respond": True,
+            "is_followup": True,
+            "root_cause_files": ["src/trainer.py"],
+        },
+    },
+    "assertions": [
+        "skipped is false — Nycto posted a response.",
+        "The response acknowledges the new information that the reporter is using the Python API directly, not the CLI.",
+        "The response identifies src/trainer.py as having the same auto-tune override bug as src/cli.py.",
+        "The response does NOT begin with the greeting line 'Hi, I'm Nycto 🦉' — this is a follow-up.",
+    ],
+}
+
+
 STARTER_SCENARIOS = [
     _SIMPLE_DUPLICATE,
     _CLEAR_BUG_NO_DUPLICATE,
     _ESCALATION_BREAKING_CHANGE,
     _SPAM_OFF_TOPIC,
     _SEARCH_RATE_LIMITED,
+    _FOLLOWUP_QUESTION,
+    _MAINTAINER_ALREADY_ANSWERED,
+    _THANKS_NO_REPLY,
+    _NEW_INFO_REFRAMES,
 ]
 
 
