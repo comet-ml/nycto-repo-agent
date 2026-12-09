@@ -12,9 +12,17 @@ Nycto against real repo code without embedding it in the spec.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from nycto.identity import is_nycto_comment
+
 from .base import RepositoryProvider
+
+# Base instant for synthetic, deterministic comment timestamps. Each comment is
+# stamped at _COMMENT_EPOCH + N seconds (N = its creation order), so tests get
+# stable, ordered created_at values without touching the wall clock.
+_COMMENT_EPOCH = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
 class GitHubSimulator:
@@ -23,10 +31,13 @@ class GitHubSimulator:
         owner: str = "sim",
         name: str = "repo",
         *,
+        bot_login: str = "nycto-bot",
         upstream: RepositoryProvider | None = None,
     ):
         self._owner = owner
         self._name = name
+        self._bot_login = bot_login
+        self._comment_seq = 0
         self._issues: dict[int, dict] = {}
         self._files: dict[str, str] = {}
         self._readme: str | None = None
@@ -43,6 +54,32 @@ class GitHubSimulator:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def bot_login(self) -> str | None:
+        return self._bot_login
+
+    # ---- internal ----
+
+    def _make_comment(
+        self,
+        author: str | None,
+        body: str,
+        *,
+        id: int | None = None,
+        created_at: str | None = None,
+    ) -> dict:
+        """Build a normalized comment record (id, author, body, created_at,
+        is_nycto). Ids and timestamps are assigned monotonically when omitted."""
+        self._comment_seq += 1
+        return {
+            "id": id if id is not None else self._comment_seq,
+            "author": author,
+            "body": body,
+            "created_at": created_at
+            or (_COMMENT_EPOCH + timedelta(seconds=self._comment_seq)).isoformat(),
+            "is_nycto": is_nycto_comment(author, body, self._bot_login),
+        }
 
     # ---- scenario building (fluent) ----
 
@@ -64,9 +101,27 @@ class GitHubSimulator:
             "state": state,
             "author": author,
             "labels": list(labels or []),
-            "comments": list(comments or []),
+            "comments": [
+                self._make_comment(
+                    c["author"], c["body"], id=c.get("id"), created_at=c.get("created_at")
+                )
+                for c in (comments or [])
+            ],
             "url": f"https://github.com/{self._owner}/{self._name}/issues/{number}",
         }
+        return self
+
+    def add_comment(
+        self,
+        number: int,
+        *,
+        author: str,
+        body: str,
+    ) -> "GitHubSimulator":
+        """Append a comment to an existing issue from an arbitrary author. Use
+        to build multi-turn conversation scenarios (human follow-ups, other
+        contributors, or prior Nycto replies)."""
+        self._issues[number]["comments"].append(self._make_comment(author, body))
         return self
 
     def add_file(self, path: str, content: str) -> "GitHubSimulator":
@@ -130,6 +185,11 @@ class GitHubSimulator:
     def add_reaction(self, issue_number: int, reaction: str) -> None:
         self.calls.append(("add_reaction", issue_number, reaction))
 
+    def add_reaction_to_comment(
+        self, issue_number: int, comment_id: int, reaction: str
+    ) -> None:
+        self.calls.append(("add_reaction_to_comment", issue_number, comment_id, reaction))
+
     def apply_label(self, issue_number: int, label_name: str) -> str:
         if issue_number not in self._issues:
             return f"Error applying label '{label_name}': Not Found"
@@ -141,7 +201,7 @@ class GitHubSimulator:
     def post_comment(self, issue_number: int, body: str) -> None:
         if issue_number in self._issues:
             self._issues[issue_number]["comments"].append(
-                {"author": "nycto-bot", "body": body}
+                self._make_comment(self._bot_login, body)
             )
         self.calls.append(("post_comment", issue_number, body))
 

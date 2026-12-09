@@ -1,6 +1,7 @@
 """Unit tests for nycto.triage, nycto.agent, and nycto.providers."""
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -377,6 +378,98 @@ class TestGitHubProviderGetFileContents:
 
 
 # ---------------------------------------------------------------------------
+# GitHubProvider — identity, comment enrichment, comment reactions
+# ---------------------------------------------------------------------------
+
+class TestGitHubProviderIdentity:
+    def setup_method(self):
+        self.provider = _make_github_provider()
+
+    def test_bot_login_resolves_and_caches(self):
+        self.provider._gh.get_user.return_value = MagicMock(login="nycto[bot]")
+        assert self.provider.bot_login == "nycto[bot]"
+        # Cached: a second access doesn't re-query the API.
+        assert self.provider.bot_login == "nycto[bot]"
+        self.provider._gh.get_user.assert_called_once()
+
+    def test_bot_login_none_when_unresolvable(self):
+        # The GitHub Actions token frequently can't resolve a user.
+        self.provider._gh.get_user.side_effect = _github_exc(403, "Forbidden")
+        assert self.provider.bot_login is None
+
+    def test_add_reaction_to_comment(self):
+        mock_issue = MagicMock()
+        mock_comment = MagicMock()
+        self.provider._repo.get_issue.return_value = mock_issue
+        mock_issue.get_comment.return_value = mock_comment
+        self.provider.add_reaction_to_comment(7, 456, "eyes")
+        self.provider._repo.get_issue.assert_called_once_with(7)
+        mock_issue.get_comment.assert_called_once_with(456)
+        mock_comment.create_reaction.assert_called_once_with("eyes")
+
+
+class TestGitHubProviderGetIssueData:
+    def _comment(self, *, id, login, body, created="2020-01-01T00:00:00+00:00"):
+        from datetime import datetime
+        c = MagicMock()
+        c.id = id
+        c.user = MagicMock()
+        c.user.login = login
+        c.body = body
+        c.created_at = datetime.fromisoformat(created)
+        return c
+
+    def _provider_with(self, issue):
+        provider = _make_github_provider()
+        provider._repo.get_issue.return_value = issue
+        provider._gh.get_user.return_value = MagicMock(login="nycto-bot")
+        return provider
+
+    def _issue(self, comments):
+        issue = MagicMock()
+        issue.number = 5
+        issue.title = "Title"
+        issue.body = "Body"
+        issue.state = "open"
+        issue.user = MagicMock()
+        issue.user.login = "reporter"
+        issue.labels = [_label("bug")]
+        issue.get_comments.return_value = comments
+        return issue
+
+    def test_comments_carry_id_author_timestamp_and_is_nycto(self):
+        comments = [
+            self._comment(id=1, login="alice", body="me too"),
+            self._comment(id=2, login="nycto-bot", body="my triage"),
+        ]
+        provider = self._provider_with(self._issue(comments))
+        data = provider.get_issue_data(5)
+        c0, c1 = data["comments"]
+        assert c0 == {
+            "id": 1, "author": "alice", "body": "me too",
+            "created_at": "2020-01-01T00:00:00+00:00", "is_nycto": False,
+        }
+        assert c1["is_nycto"] is True  # author matches bot_login
+
+    def test_marker_comment_is_nycto_even_from_other_author(self):
+        comments = [self._comment(
+            id=9, login="random-user",
+            body="reply\n<!-- nycto-feedback trace_id=abc-123 -->",
+        )]
+        provider = self._provider_with(self._issue(comments))
+        assert provider.get_issue_data(5)["comments"][0]["is_nycto"] is True
+
+    def test_only_most_recent_comments_kept(self):
+        from nycto.providers import github as gh_mod
+        comments = [self._comment(id=i, login="u", body=f"c{i}") for i in range(60)]
+        provider = self._provider_with(self._issue(comments))
+        kept = provider.get_issue_data(5)["comments"]
+        assert len(kept) == gh_mod._MAX_COMMENTS
+        # The tail (most recent) is retained.
+        assert kept[-1]["id"] == 59
+
+
+# ---------------------------------------------------------------------------
 # build_repo_context  (moved to agent.py)
 # ---------------------------------------------------------------------------
 
@@ -442,6 +535,113 @@ class TestBuildIssueMessage:
     def test_no_labels_shows_none(self):
         msg = agent.build_issue_message(self._issue(labels=[]))
         assert "none" in msg
+
+
+# ---------------------------------------------------------------------------
+# strip_nycto_footer
+# ---------------------------------------------------------------------------
+
+class TestStripNyctoFooter:
+    def test_removes_feedback_marker(self):
+        body = "My triage answer.\n\n<!-- nycto-feedback trace_id=abc-123 -->"
+        assert agent.strip_nycto_footer(body) == "My triage answer."
+
+    def test_removes_rating_line(self):
+        body = "Answer.\n\n_Was this helpful? React to this comment with 👍 or 👎 to rate my response._"
+        assert agent.strip_nycto_footer(body) == "Answer."
+
+    def test_removes_opik_trace_link_and_separator(self):
+        body = (
+            "Answer.\n\n---\n*[View Nycto trace in Opik](https://example.com/x)*"
+            "\n\n<!-- nycto-feedback trace_id=abc-123 -->"
+        )
+        assert agent.strip_nycto_footer(body) == "Answer."
+
+    def test_preserves_body_without_footer(self):
+        assert agent.strip_nycto_footer("Just an answer.") == "Just an answer."
+
+    def test_keeps_internal_horizontal_rules(self):
+        # Only trailing separators are dropped; mid-body structure survives.
+        body = "## Solution\nDo X.\n\n---\n\n## Next Steps\nDo Y."
+        assert agent.strip_nycto_footer(body) == body
+
+
+# ---------------------------------------------------------------------------
+# build_conversation
+# ---------------------------------------------------------------------------
+
+class TestBuildConversation:
+    def _issue(self, comments, **overrides):
+        base = {
+            "number": 1,
+            "title": "Something broke",
+            "author": "user1",
+            "labels": [],
+            "state": "open",
+            "body": "It does not work.",
+            "comments": comments,
+        }
+        base.update(overrides)
+        return base
+
+    def _comment(self, author, body, is_nycto):
+        return {"id": 1, "author": author, "body": body,
+                "created_at": "2020-01-01T00:00:01+00:00", "is_nycto": is_nycto}
+
+    def test_issue_only_is_single_user_turn(self):
+        msgs = agent.build_conversation(self._issue([]), bot_login="nycto-bot")
+        assert len(msgs) == 1
+        assert msgs[0]["role"] == "user"
+        assert "Something broke" in msgs[0]["content"]
+        assert "It does not work." in msgs[0]["content"]
+
+    def test_nycto_comment_becomes_assistant_turn(self):
+        comments = [self._comment("nycto-bot", "Here is my triage.", True)]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        assert [m["role"] for m in msgs] == ["user", "assistant"]
+        assert msgs[1]["content"] == "Here is my triage."
+
+    def test_human_followup_becomes_user_turn_with_attribution(self):
+        comments = [
+            self._comment("nycto-bot", "My triage.", True),
+            self._comment("alice", "That didn't work.", False),
+        ]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+        assert "**@alice**: That didn't work." == msgs[2]["content"]
+
+    def test_consecutive_same_role_comments_coalesced(self):
+        comments = [
+            self._comment("alice", "first", False),
+            self._comment("bob", "second", False),
+        ]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        # Issue turn + the two human comments all coalesce into one user turn.
+        assert [m["role"] for m in msgs] == ["user"]
+        assert "**@alice**: first" in msgs[0]["content"]
+        assert "**@bob**: second" in msgs[0]["content"]
+
+    def test_alternation_preserved_across_back_and_forth(self):
+        comments = [
+            self._comment("alice", "q1", False),
+            self._comment("nycto-bot", "a1", True),
+            self._comment("alice", "q2", False),
+            self._comment("nycto-bot", "a2", True),
+        ]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+
+    def test_strips_footer_from_replayed_nycto_turn(self):
+        body = "Triage.\n\n_Was this helpful? React with 👍 or 👎._\n\n<!-- nycto-feedback trace_id=abc-123 -->"
+        comments = [self._comment("nycto-bot", body, True)]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        assert msgs[1]["content"] == "Triage."
+
+    def test_falls_back_to_login_when_is_nycto_absent(self):
+        # Comments lacking the precomputed is_nycto flag are classified live.
+        comments = [{"author": "nycto-bot", "body": "mine"}]
+        msgs = agent.build_conversation(self._issue(comments), bot_login="nycto-bot")
+        assert msgs[1]["role"] == "assistant"
 
 
 # ---------------------------------------------------------------------------
@@ -549,8 +749,48 @@ class TestGitHubSimulator:
     def test_post_comment_records_and_appends(self):
         sim = GitHubSimulator().add_issue(7, title="t", body="b")
         sim.post_comment(7, "hello")
-        assert sim.issue(7)["comments"] == [{"author": "nycto-bot", "body": "hello"}]
+        comments = sim.issue(7)["comments"]
+        assert len(comments) == 1
+        posted = comments[0]
+        assert posted["author"] == "nycto-bot"
+        assert posted["body"] == "hello"
+        # Comments posted by the bot are recognized as Nycto's own.
+        assert posted["is_nycto"] is True
+        assert "id" in posted and "created_at" in posted
         assert ("post_comment", 7, "hello") in sim.calls
+
+    def test_add_comment_from_human_is_not_nycto(self):
+        sim = GitHubSimulator().add_issue(7, title="t", body="b")
+        sim.add_comment(7, author="alice", body="still broken")
+        comment = sim.issue(7)["comments"][-1]
+        assert comment["author"] == "alice"
+        assert comment["is_nycto"] is False
+
+    def test_comment_with_marker_recognized_as_nycto(self):
+        # Even from a non-bot author, a feedback marker marks it as Nycto's.
+        sim = GitHubSimulator().add_issue(
+            7, title="t", body="b",
+            comments=[{"author": "someone-else",
+                       "body": "reply\n<!-- nycto-feedback trace_id=abc-123 -->"}],
+        )
+        assert sim.issue(7)["comments"][0]["is_nycto"] is True
+
+    def test_comment_ids_and_timestamps_are_monotonic(self):
+        sim = GitHubSimulator().add_issue(7, title="t", body="b")
+        sim.add_comment(7, author="alice", body="one")
+        sim.add_comment(7, author="bob", body="two")
+        c1, c2 = sim.issue(7)["comments"]
+        assert c1["id"] < c2["id"]
+        assert c1["created_at"] < c2["created_at"]
+
+    def test_add_reaction_to_comment_records(self):
+        sim = GitHubSimulator().add_issue(7, title="t", body="b")
+        sim.add_reaction_to_comment(7, 123, "eyes")
+        assert ("add_reaction_to_comment", 7, 123, "eyes") in sim.calls
+
+    def test_bot_login_default(self):
+        assert GitHubSimulator().bot_login == "nycto-bot"
+        assert GitHubSimulator(bot_login="custom-bot").bot_login == "custom-bot"
 
     def test_add_reaction_records_only(self):
         sim = GitHubSimulator().add_issue(7, title="t", body="b")
@@ -756,6 +996,211 @@ class TestMakeTools:
         # make_tools() time.
         self.tools["apply_label"]("Escalated request")
         assert "Escalated request" in self.sim.issue(42)["labels"]
+
+
+# ---------------------------------------------------------------------------
+# make_tool_definitions
+# ---------------------------------------------------------------------------
+
+class TestMakeToolDefinitions:
+    def test_includes_skip_response_with_required_reason(self):
+        defs = {d["name"]: d for d in agent.make_tool_definitions("Escalated request")}
+        assert "skip_response" in defs
+        assert defs["skip_response"]["input_schema"]["required"] == ["reason"]
+
+    def test_escalation_tag_threaded_into_apply_label(self):
+        defs = {d["name"]: d for d in agent.make_tool_definitions("needs-design")}
+        assert "needs-design" in defs["apply_label"]["description"]
+
+
+# ---------------------------------------------------------------------------
+# run_agent — the tool-calling loop, conversation seeding, and skip path
+# ---------------------------------------------------------------------------
+
+class _FakeClient:
+    """Anthropic stand-in: returns scripted responses and records create() calls."""
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+
+    @property
+    def messages(self):
+        return self
+
+    def create(self, **kwargs):
+        # Snapshot the messages list: run_agent mutates the same list object
+        # after create() returns, so a stored reference would reflect later state.
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
+        return self._responses.pop(0)
+
+
+def _text_block(text):
+    return SimpleNamespace(type="text", text=text)
+
+
+def _tool_block(name, tool_input, id="tool-1"):
+    return SimpleNamespace(type="tool_use", name=name, input=tool_input, id=id)
+
+
+def _response(stop_reason, content):
+    return SimpleNamespace(stop_reason=stop_reason, content=content)
+
+
+def _run(sim, client, issue_number=1):
+    return agent.run_agent(
+        sim, issue_number, client=client, system_prompt="sys",
+        escalation_tag="Escalated request", repo_owner="o", repo_name="r",
+    )
+
+
+class TestRunAgent:
+    def _sim(self):
+        return GitHubSimulator().add_issue(1, title="t", body="b").set_readme("# repo")
+
+    def test_returns_text_on_end_turn(self):
+        client = _FakeClient([_response("end_turn", [_text_block("My answer.")])])
+        text, _ = _run(self._sim(), client)
+        assert text == "My answer."
+
+    def test_skip_response_returns_none(self):
+        client = _FakeClient([
+            _response("tool_use", [_tool_block("skip_response", {"reason": "already answered"})]),
+        ])
+        text, _ = _run(self._sim(), client)
+        assert text is None
+
+    def test_dispatches_tool_then_finishes(self):
+        client = _FakeClient([
+            _response("tool_use", [_tool_block("list_directory", {"path": ""})]),
+            _response("end_turn", [_text_block("done")]),
+        ])
+        text, _ = _run(self._sim(), client)
+        assert text == "done"
+        # The second turn carries the tool_result back to the model.
+        second = client.calls[1]["messages"]
+        tool_results = [
+            block
+            for m in second
+            if isinstance(m["content"], list)
+            for block in m["content"]
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        assert tool_results
+
+    def test_seeds_conversation_with_prior_nycto_turn(self):
+        sim = self._sim()
+        sim.add_comment(1, author="nycto-bot", body="prior triage")
+        sim.add_comment(1, author="alice", body="that didn't work")
+        client = _FakeClient([_response("end_turn", [_text_block("reply")])])
+        _run(sim, client)
+        sent = client.calls[0]["messages"]
+        # Nycto's earlier comment is replayed as an assistant turn.
+        assert any(m["role"] == "assistant" and "prior triage" in m["content"] for m in sent)
+        # The final turn is a user turn with the action nudge folded in.
+        assert sent[-1]["role"] == "user"
+        assert "skip_response" in sent[-1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# _get_triggering_comment
+# ---------------------------------------------------------------------------
+
+class TestGetTriggeringComment:
+    def test_parses_comment_from_event(self, tmp_path):
+        event = {"issue": {"number": 5},
+                 "comment": {"id": 99, "user": {"login": "alice"}, "body": "help please"}}
+        event_file = tmp_path / "event.json"
+        event_file.write_text(json.dumps(event))
+        with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(event_file)}):
+            comment = nycto._get_triggering_comment()
+        assert comment == {"id": 99, "author": "alice", "body": "help please"}
+
+    def test_none_when_event_has_no_comment(self, tmp_path):
+        event_file = tmp_path / "event.json"
+        event_file.write_text(json.dumps({"issue": {"number": 5}}))
+        with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(event_file)}):
+            assert nycto._get_triggering_comment() is None
+
+    def test_none_when_no_event_path(self):
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_EVENT_PATH"}
+        with patch.dict(os.environ, env, clear=True):
+            assert nycto._get_triggering_comment() is None
+
+
+# ---------------------------------------------------------------------------
+# triage.main — loop guard, reaction target, skip handling
+# ---------------------------------------------------------------------------
+
+class TestMain:
+    def _event(self, tmp_path, monkeypatch, event):
+        event_file = tmp_path / "event.json"
+        event_file.write_text(json.dumps(event))
+        monkeypatch.setenv("ISSUE_NUMBER", str(event["issue"]["number"]))
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_file))
+
+    def _provider(self):
+        provider = MagicMock()
+        provider.bot_login = "nycto-bot"
+        provider.get_issue_data.return_value = {"title": "t"}
+        return provider
+
+    def _patches(self, provider, *, agent_return):
+        return (
+            patch("nycto.triage.GitHubProvider", return_value=provider),
+            patch("nycto.triage.run_agent", return_value=agent_return),
+            patch("nycto.triage.load_system_prompt", return_value="sys"),
+            patch("nycto.triage.make_client", return_value=MagicMock()),
+        )
+
+    def _run_main(self, provider, agent_return):
+        p1, p2, p3, p4 = self._patches(provider, agent_return=agent_return)
+        with p1, p2 as run_agent_mock, p3, p4:
+            nycto.main()
+        return run_agent_mock
+
+    def test_skips_own_triggering_comment(self, tmp_path, monkeypatch):
+        # A comment carrying Nycto's feedback marker must never trigger a run.
+        self._event(tmp_path, monkeypatch, {
+            "issue": {"number": 5},
+            "comment": {"id": 1, "user": {"login": "someone"},
+                        "body": "reply\n<!-- nycto-feedback trace_id=abc-123 -->"},
+        })
+        provider = self._provider()
+        run_agent_mock = self._run_main(provider, ("text", None))
+        run_agent_mock.assert_not_called()
+        provider.add_reaction.assert_not_called()
+        provider.add_reaction_to_comment.assert_not_called()
+
+    def test_reacts_on_triggering_comment(self, tmp_path, monkeypatch):
+        self._event(tmp_path, monkeypatch, {
+            "issue": {"number": 5},
+            "comment": {"id": 99, "user": {"login": "alice"}, "body": "help"},
+        })
+        provider = self._provider()
+        self._run_main(provider, (None, None))  # skip keeps the path short
+        provider.add_reaction_to_comment.assert_called_once_with(5, 99, "eyes")
+        provider.add_reaction.assert_not_called()
+
+    def test_reacts_on_issue_when_no_comment(self, tmp_path, monkeypatch):
+        self._event(tmp_path, monkeypatch, {"issue": {"number": 5}})
+        provider = self._provider()
+        self._run_main(provider, (None, None))
+        provider.add_reaction.assert_called_once_with(5, "eyes")
+        provider.add_reaction_to_comment.assert_not_called()
+
+    def test_does_not_post_when_skipped(self, tmp_path, monkeypatch):
+        self._event(tmp_path, monkeypatch, {"issue": {"number": 5}})
+        provider = self._provider()
+        self._run_main(provider, (None, "trace-1"))
+        provider.post_comment.assert_not_called()
+
+    def test_posts_comment_on_normal_response(self, tmp_path, monkeypatch):
+        self._event(tmp_path, monkeypatch, {"issue": {"number": 5}})
+        provider = self._provider()
+        self._run_main(provider, ("Here is my triage.", None))
+        provider.post_comment.assert_called_once()
+        posted_body = provider.post_comment.call_args.args[1]
+        assert "Here is my triage." in posted_body
 
 
 # ---------------------------------------------------------------------------

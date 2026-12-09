@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -27,13 +26,17 @@ import opik
 from dotenv import load_dotenv
 from github import Github
 
+from nycto.identity import MARKER_RE, parse_trace_id
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-# Matches the marker written by nycto._feedback_marker. Keep the two in sync.
-MARKER_RE = re.compile(r"<!--\s*nycto-feedback\s+trace_id=([0-9a-fA-F-]+)\s*-->")
+# MARKER_RE and parse_trace_id come from nycto.identity (single source of truth
+# for the marker format) and are re-exported here so existing callers/tests that
+# reference nycto.feedback.MARKER_RE / parse_trace_id keep working.
+__all__ = ["MARKER_RE", "parse_trace_id"]
 
 # Opik feedback-score name. Net helpfulness in [0, 1]: 1.0 = all 👍, 0.0 = all 👎.
 FEEDBACK_SCORE_NAME = "user_feedback"
@@ -61,14 +64,6 @@ def _get_repo_owner_name() -> tuple[str, str]:
     if not owner or not name:
         raise ValueError("Set NYCTO_GITHUB_REPO_OWNER and NYCTO_GITHUB_REPO_NAME")
     return owner, name
-
-
-def parse_trace_id(comment_body: str) -> str | None:
-    """Extract the Opik trace id from a Nycto comment's hidden marker, or None."""
-    if not comment_body:
-        return None
-    match = MARKER_RE.search(comment_body)
-    return match.group(1) if match else None
 
 
 def collect_thumbs(reactions) -> tuple[list[str], list[str]]:

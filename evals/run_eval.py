@@ -80,13 +80,20 @@ def make_task():
             max_tokens=MAX_TOKENS,
         )
 
+        # comment is None when Nycto chose to stay silent (called skip_response).
+        # Surface that explicitly so assertions can grade the skip decision, and
+        # give the judge readable text instead of a bare None.
+        skipped = comment is None
+        output = comment if comment is not None else "(Nycto stayed silent — no comment posted.)"
+
         final_issue = sim.issue(target)
         applied = [lbl for op, _, lbl in (c for c in sim.calls if len(c) == 3 and c[0] == "apply_label")]
         searches = [q for op, q in (c for c in sim.calls if len(c) == 2 and c[0] == "search_issues")]
 
         return {
             "input": {"target_issue": target, "issues": spec.get("issues", [])},
-            "output": comment,
+            "output": output,
+            "skipped": skipped,
             # State after the run — assertions can judge real outcomes
             "final_labels": final_issue["labels"],
             "applied_labels": applied,

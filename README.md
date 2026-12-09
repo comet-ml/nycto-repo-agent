@@ -1,11 +1,13 @@
 # Nycto 🦉
 
-Nycto is a GitHub Action that triages new issues using Anthropic. When an issue is opened, Nycto:
+Nycto is a GitHub Action that engages with issues using Anthropic. When an issue is opened, Nycto:
 
 1. Searches for similar issues and existing workarounds
 2. Explores the source code to find where the problem lives
 3. Posts a structured comment with a solution, code investigation, and next steps
 4. Escalates complex design issues by applying a configurable label
+
+Nycto also follows the **ongoing conversation**: when someone comments on an issue Nycto has engaged with, it sees the full thread — the reporter, other contributors, and its own earlier replies — and posts a focused follow-up. When a reply would add no value (a maintainer has already answered, the comment is a "thanks", or it isn't addressed to Nycto), it stays silent. See [Conversation behavior](#conversation-behavior).
 
 Activity is traced to [Opik](https://opik.com) for observability. Viewers can rate each response with a 👍/👎 reaction, which is synced back to Opik as human feedback — see [Response feedback](#response-feedback).
 
@@ -41,6 +43,8 @@ name: Nycto Issue Triage
 on:
   issues:
     types: [opened]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -48,7 +52,8 @@ on:
         required: true
         type: number
 
-# One Nycto run per issue at a time
+# One Nycto run per issue at a time. Follow-up comments queue rather than cancel
+# so Nycto sees each new turn (cancel-in-progress would drop earlier comments).
 concurrency:
   group: nycto-issue-${{ github.event.issue.number || github.event.inputs.issue_number }}
   cancel-in-progress: false
@@ -57,6 +62,13 @@ jobs:
   triage:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Never react to comments from bots — including Nycto's own — which would
+    # otherwise loop. Pull-request comments also arrive as `issue_comment`;
+    # `github.event.issue.pull_request` is set only on PRs, so we skip those.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.comment.user.type != 'Bot' &&
+       !github.event.issue.pull_request)
     permissions:
       issues: write
       contents: read
@@ -75,6 +87,20 @@ jobs:
           OPIK_WORKSPACE: ${{ vars.OPIK_WORKSPACE }}
           ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
 ```
+
+> **Why both triggers?** `issues: [opened]` starts the conversation; `issue_comment: [created]` lets Nycto follow up as the discussion continues. The triggering comment is read from the GitHub event payload — no extra inputs are needed. Nycto guards against replying to its own comments in two places: the workflow `if:` above (skips bot-authored comments) and the agent itself (recognizes its hidden trace marker), so it never talks to itself even if invoked manually.
+
+## Conversation behavior
+
+Every comment on an issue (from a human) wakes Nycto, and it sees the whole thread reconstructed as a conversation — the issue, every participant's comments, and Nycto's own earlier replies. From that context it responds in one of three ways:
+
+- **First response** — on a freshly opened issue (or an issue Nycto hasn't commented on yet), it runs the full triage: searches for duplicates, investigates the code, and posts the structured comment (solution / code investigation / next steps).
+- **Follow-up** — on an issue it has already engaged with, it answers conversationally: addressing the new question, incorporating new information, or revising earlier guidance. Follow-ups skip the greeting and the rigid section template.
+- **Stay silent** — when a reply would add no value, Nycto posts nothing. It skips when the latest comment is addressed to a human maintainer, a maintainer has already given a definitive answer, the comment is a simple acknowledgement ("thanks", "👍"), or it raises no new actionable question.
+
+Because Nycto reacts to **every** human comment, the skip behavior is what keeps it from being noisy — silence is the default when it has nothing useful to add. The skip decision (and its reason) is recorded on the Opik trace for that run.
+
+> **Tuning what Nycto replies to vs. skips** lives entirely in the system prompt — see [Customizing the system prompt](#customizing-the-system-prompt). The trigger scope (which comments wake Nycto at all) is controlled by the workflow `on:` / `if:` above; for example, to only respond when explicitly mentioned, add a guard like `contains(github.event.comment.body, '@your-bot-handle')`.
 
 ## GitHub App requirements
 
@@ -115,6 +141,8 @@ The base prompt — used only to seed Opik that first time — is resolved from 
 | `$escalation_tag` | Value of `NYCTO_ESCALATION_TAG` |
 
 > Once the Opik prompt exists, it is the source of truth — changing `NYCTO_SYSTEM_PROMPT` / `NYCTO_PROMPT_FILE` no longer affects an already-seeded prompt. To change Nycto's behavior after bootstrap, edit the prompt in the Opik UI (see [Using an Opik-managed prompt](#using-an-opik-managed-prompt)).
+
+> **Upgrading an existing project to conversational follow-ups.** The [conversation behavior](#conversation-behavior) (first-response vs. follow-up vs. skip) is driven by the system prompt. The built-in base prompt already includes it, but a project whose Opik prompt was seeded by an **older** Nycto version keeps that older text — adding the `issue_comment` trigger alone won't teach it to follow up or stay silent. Update the Opik prompt to get the new behavior: either edit it in the Opik UI to add the follow-up/skip guidance, or create a fresh version (e.g. delete the prompt so the next run re-seeds it from the current base prompt, or pin a new `NYCTO_OPIK_PROMPT_VERSION`).
 
 **Example: prompt file in the workflow**
 
