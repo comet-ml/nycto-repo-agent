@@ -18,7 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "ruff>=0.6",
+    "ruff>=0.6,<0.16",  # 0.16 adds default rules the code doesn't pass yet
     "mypy>=1.11",
     "pyyaml>=6.0",
 ]
